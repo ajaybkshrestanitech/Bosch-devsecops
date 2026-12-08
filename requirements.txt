@@ -1,0 +1,3 @@
+# PLANTED: old versions with known CVEs (demo). Fixed versions in requirements-fixed.txt
+requests==2.25.1
+PyYAML==5.3

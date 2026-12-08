@@ -1,0 +1,120 @@
+# DevSecOps security workflow: Secret scan -> Dependency scan -> SAST -> SBOM + licences -> Security gate -> Deploy
+trigger:
+  branches: { include: [ main ] }
+pr: none          # PRs into main use the Build Validation branch policy
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  GITLEAKS_VERSION: '8.21.2'
+  firmwareVersion: '2.0'
+
+stages:
+# ===================================================================== 1. SECURITY SCANS (parallel jobs)
+- stage: SecurityScan
+  displayName: 'Security scans'
+  jobs:
+  - job: SecretScan
+    displayName: 'Secret scan (gitleaks)'
+    steps:
+    - checkout: self
+      fetchDepth: 0                         # full history - secrets in old commits count too
+    - script: |
+        set -e
+        curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v$(GITLEAKS_VERSION)/gitleaks_$(GITLEAKS_VERSION)_linux_x64.tar.gz | tar xz gitleaks
+        ./gitleaks version
+      displayName: 'Install gitleaks'
+    - script: |
+        ./gitleaks detect --source . --config .gitleaks.toml --redact \
+          --report-format sarif --report-path $(Build.ArtifactStagingDirectory)/gitleaks.sarif --exit-code 1
+      displayName: 'Scan repo + history for secrets'
+    - publish: $(Build.ArtifactStagingDirectory)
+      artifact: CodeAnalysisLogs-secrets
+      condition: always()
+
+  - job: DependencyScan
+    displayName: 'Dependency scan (pip-audit)'
+    steps:
+    - task: UsePythonVersion@0
+      inputs: { versionSpec: '3.12' }
+    - script: python -m pip install --quiet pip-audit
+      displayName: 'Install pip-audit'
+    - script: |
+        pip-audit -r requirements.txt --desc on -f markdown -o $(Build.ArtifactStagingDirectory)/dependencies.md || rc=$?
+        cat $(Build.ArtifactStagingDirectory)/dependencies.md
+        exit ${rc:-0}
+      displayName: 'Check requirements.txt for known CVEs'
+    - publish: $(Build.ArtifactStagingDirectory)
+      artifact: CodeAnalysisLogs-dependencies
+      condition: always()
+
+  - job: SAST
+    displayName: 'Code scan (bandit SAST)'
+    steps:
+    - task: UsePythonVersion@0
+      inputs: { versionSpec: '3.12' }
+    - script: python -m pip install --quiet "bandit[sarif]"
+      displayName: 'Install bandit'
+    - script: |
+        bandit -r scripts -ll -f sarif -o $(Build.ArtifactStagingDirectory)/bandit.sarif || rc=$?
+        bandit -r scripts -ll -f screen || true
+        exit ${rc:-0}
+      displayName: 'Scan code (medium+ severity fails)'
+    - publish: $(Build.ArtifactStagingDirectory)
+      artifact: CodeAnalysisLogs-sast
+      condition: always()
+
+  - job: SBOM
+    displayName: 'SBOM + licence check'
+    steps:
+    - task: UsePythonVersion@0
+      inputs: { versionSpec: '3.12' }
+    - script: |
+        set -e
+        python -m pip install --quiet -r requirements.txt pip-licenses
+        pip-licenses --from=mixed --format=markdown --with-urls | tee $(Build.ArtifactStagingDirectory)/licenses.md
+        pip-licenses --fail-on="GNU General Public License v3 (GPLv3);GNU General Public License v2 (GPLv2)"
+      displayName: 'Licence policy (block GPL)'
+    - script: |
+        set -e
+        curl -sSLo sbom-tool https://github.com/microsoft/sbom-tool/releases/latest/download/sbom-tool-linux-x64
+        chmod +x sbom-tool
+        mkdir -p drop && cp -r scripts requirements.txt drop/
+        ./sbom-tool generate -b drop -bc . -pn ecu-ota-client -pv $(firmwareVersion) -ps "BOSCH Training" -nsb https://bosch.example/ecu
+        cp -r drop/_manifest $(Build.ArtifactStagingDirectory)/
+      displayName: 'Generate SBOM (SPDX 2.2)'
+    - publish: $(Build.ArtifactStagingDirectory)
+      artifact: sbom-and-licences
+
+# ===================================================================== 2. SECURITY GATE
+- stage: SecurityGate
+  displayName: 'Security gate'
+  dependsOn: SecurityScan
+  condition: succeeded()                    # any failed scan above stops the release here
+  jobs:
+  - job: Gate
+    steps:
+    - checkout: none
+    - script: echo "All scans passed - release may continue"
+      displayName: 'Gate passed'
+
+# ===================================================================== 3. DEPLOY with secrets from Key Vault
+- stage: DeployQA
+  displayName: 'Deploy to QA'
+  dependsOn: SecurityGate
+  variables:
+  - group: kv-ecu-secrets                   # Key Vault-linked variable group (Module 12)
+  jobs:
+  - deployment: QA
+    environment: QA                         # approval check
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+          - script: |
+              echo "Deploying OTA client - secret length ${#FLEET_API_KEY} (value masked)"
+            env:
+              FLEET_API_KEY: $(fleet-api-token)
+            displayName: 'Deploy using secret from Key Vault'

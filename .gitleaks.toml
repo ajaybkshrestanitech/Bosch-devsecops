@@ -1,0 +1,7 @@
+# Use the default gitleaks rules; allowlist demo files that must contain fake keys
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Training fixtures"
+paths = ['''docs/.*\.md''']
